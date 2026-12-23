@@ -1,0 +1,28 @@
+name: Atualizar dados
+
+on:
+  schedule:
+    - cron: '23 14 * * 1-5' # segunda a sexta, 11h23 de Brasília: depois das taxas do Tesouro
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: atualizar
+
+jobs:
+  atualizar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Baixar e gerar o arquivo
+        run: python3 coletor_cvm.py "$RUNNER_TEMP/cvm" fundamentos.json
+      - name: Salvar se mudou
+        run: |
+          git diff --quiet -- fundamentos.json && exit 0
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add fundamentos.json
+          git commit -m "Dados de $(date +%F)"
+          git push
