@@ -3,6 +3,7 @@
 
 Só usa dados abertos da CVM (grátis, sem chave, licença ODbL) e a biblioteca padrão do Python.
 Não traz preço: a CVM não publica cotação. O preço entra depois, de outra fonte.
+As datas dos dividendos saem do PDF de cada aviso (datas_aviso.py) e precisam do pdftotext (pacote poppler-utils).
 
 Uso: python3 coletor_cvm.py [pasta_de_cache] [arquivo_de_saida]
 """
@@ -10,14 +11,19 @@ import csv
 import io
 import json
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import urllib.error
 import urllib.request
 import zipfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from pathlib import Path
+
+import datas_aviso
 
 BASE = 'https://dados.cvm.gov.br/dados'
 SAIDA = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(__file__).resolve().parent.parent / 'src' / 'data' / 'fundamentos.json'
@@ -534,6 +540,42 @@ def avisos(cache):
     return {c: [v for _, v in sorted(d.items(), reverse=True)[:2]] for c, d in todos.items()}
 
 
+DOCUMENTO = 'https://www.rad.cvm.gov.br/ENET/frmDownloadDocumento.aspx?Tela=ext&descTipo=IPE&CodigoInstituicao=1&numProtocolo={}&numSequencia={}&numVersao={}'
+LEITOR = 1  # mude quando melhorar o datas_aviso.py: faz ler de novo todos os avisos
+
+
+def datas_dos_avisos(emp, cache):
+    """Põe as datas em cada aviso (4º item). Só baixa o documento que ainda não foi lido."""
+    antes = json.loads(SAIDA.read_text(encoding='utf-8')) if SAIDA.exists() else {}
+    lidos = {a[2]: a[3] for e in antes.get('empresas', []) for a in e.get('avisos', []) if len(a) > 3} if antes.get('leitor') == LEITOR else {}
+    limite = (HOJE - timedelta(days=366)).isoformat()
+    todos = {a[2]: a for e in emp for a in e.get('avisos', []) if a[0] >= limite}
+
+    def ler(a):
+        if a[2] in lidos:
+            return lidos[a[2]]
+        try:
+            pdf = cache / f'aviso-{a[2]}.pdf'
+            if not pdf.exists():
+                with urllib.request.urlopen(DOCUMENTO.format(*a[2].split('.')), timeout=60) as r:
+                    pdf.write_bytes(r.read(20_000_000))
+            texto = lambda *op: subprocess.run(['pdftotext', *op, str(pdf), '-'], capture_output=True, timeout=30, check=True).stdout.decode('utf-8', 'ignore')
+            return datas_aviso.resumo(texto(), texto('-layout'), date.fromisoformat(a[0]))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None  # tenta de novo amanhã
+
+    if not shutil.which('pdftotext'):
+        print('sem pdftotext: avisos ficam sem as datas novas')
+        achados = {k: lidos.get(k) for k in todos}
+    else:
+        with ThreadPoolExecutor(4) as fila:
+            achados = dict(zip(todos, fila.map(ler, todos.values())))
+    for e in emp:
+        if 'avisos' in e:
+            e['avisos'] = [[*a[:3], achados[a[2]]] if achados.get(a[2]) is not None else a[:3] for a in e['avisos']]
+    print(f'avisos: {len(todos)}, novos {sum(k not in lidos for k in todos)}, com data {sum(bool(v) for v in achados.values())}, sem leitura {sum(v is None for v in achados.values())}')
+
+
 TESOURO = ('https://www.tesourotransparente.gov.br/ckan/dataset/df56aa42-484a-4a59-8184-7676580c81e3/resource/'
            '796d2059-14e9-44e3-80c9-2d9e30b405c1/download/precotaxatesourodireto.csv')
 
@@ -585,13 +627,14 @@ def main():
     for rot, f in (('empresas', f1), ('fiis', f2)):
         for motivo, ts in f.items():
             print(f'fora ({rot}) {motivo}: {len(ts)}', ' '.join(sorted(ts)[:25] if 'confer' not in motivo else sorted(ts)[::max(1, len(ts) // 20)]))
+    datas_dos_avisos(emp, cache)
     if len(emp) < 200 or len(fundos) < 100:
         sys.exit(f'Poucos dados ({len(emp)} ações, {len(fundos)} FIIs): não gravei nada.')
     if SAIDA.exists():
         antes = json.loads(SAIDA.read_text(encoding='utf-8'))
         if len(emp) < 0.9 * len(antes['empresas']) or len(fundos) < 0.9 * len(antes['fiis']):
             sys.exit(f"Caiu demais (antes {len(antes['empresas'])} ações e {len(antes['fiis'])} FIIs, agora {len(emp)} e {len(fundos)}): mantive o arquivo antigo.")
-    SAIDA.write_text(json.dumps({'atualizadoEm': HOJE.isoformat(), 'fonte': 'CVM dados abertos', 'empresas': emp, 'fiis': fundos, 'etfs': fundos_indice, **({'tesouro': titulos} if titulos else {})}, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
+    SAIDA.write_text(json.dumps({'atualizadoEm': HOJE.isoformat(), 'fonte': 'CVM dados abertos', 'leitor': LEITOR, 'empresas': emp, 'fiis': fundos, 'etfs': fundos_indice, **({'tesouro': titulos} if titulos else {})}, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
     print(f'{len(emp)} ações e {len(fundos)} FIIs, {len(fundos_indice)} ETFs em {SAIDA} ({SAIDA.stat().st_size // 1024} KB)')
 
 
